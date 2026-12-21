@@ -1,0 +1,343 @@
+"""Exercise the actual LNbits extension manager in a disposable FakeWallet server."""
+
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sys
+import tempfile
+from zipfile import ZipFile
+from unittest.mock import patch
+import httpx
+import uvicorn
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = Path(os.environ["LNBITS_CORE_PATH"]).resolve()
+CONFIG = json.loads((ROOT / "config.json").read_text())
+EXT, VERSION = (CONFIG["id"], CONFIG["version"])
+ZIP = ROOT / "dist" / f"{EXT}-{VERSION}.zip"
+REGISTRY = "https://raw.githubusercontent.com/lnbits/lnbits-extensions-wasm/main/extensions-dev.json"
+PUBLISHED = False
+SOURCE = REGISTRY if PUBLISHED else "https://fixtures.invalid/extensions-dev.json"
+ORIGINAL = None
+ORIGINAL_MANIFEST = "https://fixtures.invalid/python.json"
+
+
+def local_artifacts():
+    """Only substitute external fixture bytes. The installer checks the digest."""
+    from lnbits.core.models import extensions
+    from wasmtime import Engine
+    from wasmtime.component import Component
+
+    with ZipFile(ZIP) as archive:
+        engine = Engine()
+        module = Component(engine, archive.read(f"{EXT}/" + CONFIG["wasm"]["module"]))
+        exports = module.type.exports(engine)
+        for export in CONFIG["wasm"]["exports"]:
+            assert export["name"] in exports, export
+    archive_url = f"https://fixtures.invalid/{ZIP.name}"
+    details_url = "https://fixtures.invalid/config.json"
+    release = dict(
+        CONFIG,
+        archive=archive_url,
+        details_link=details_url,
+        hash=hashlib.sha256(ZIP.read_bytes()).hexdigest(),
+        repo=f"https://github.com/lnbits/{EXT}",
+    )
+    metadata = {SOURCE: {"extensions": [release]}, details_url: CONFIG}
+    archives = {archive_url: ZIP}
+
+    async def fetch(url, error_msg):
+        return metadata[url]
+
+    async def download(url, save_path):
+        save_path.write_bytes(archives[url].read_bytes())
+
+    extensions.extension_metadata_get = fetch
+    extensions.download_url_async = download
+
+
+async def run_tests(base):
+    manager = "/api/v1/extension"
+    endpoint = f"{manager}/{EXT}"
+    async with httpx.AsyncClient(base_url=base, timeout=90, trust_env=False) as api:
+        password = secrets.token_hex(18)
+        login = await api.put(
+            "/api/v1/auth/first_install",
+            json={
+                "username": "extension_admin",
+                "password": password,
+                "password_repeat": password,
+                "first_install_token": "",
+            },
+        )
+        token = login.raise_for_status().json()["access_token"]
+        api.headers["Authorization"] = f"Bearer {token}"
+        releases = (await api.get(endpoint + "/releases")).raise_for_status().json()
+        matches = [
+            r
+            for r in releases
+            if r["version"] == VERSION and r["source_repo"] == SOURCE
+        ]
+        assert len(matches) == 1, releases
+        release = matches[0]
+        assert release["hash"] == hashlib.sha256(ZIP.read_bytes()).hexdigest()
+        assert {p["id"] for p in release["permissions"]} == {
+            p["id"] for p in CONFIG["permissions"]
+        }
+        response = await api.post(
+            manager,
+            json={
+                "ext_id": EXT,
+                "archive": release["archive"],
+                "source_repo": SOURCE,
+                "version": VERSION,
+                "permissions": release["permissions"],
+            },
+        )
+        if response.is_error:
+            raise RuntimeError(
+                f"Install failed ({response.status_code}) {response.text[:400]}"
+            )
+        for action in ("deactivate", "activate", "enable"):
+            result = await api.put(f"{endpoint}/{action}")
+            assert result.raise_for_status().json()["success"], action
+        print("Verified installation, permissions and reactivation", EXT, flush=True)
+        url = "/api/v1/ext/" + EXT
+        wallet = (
+            (await api.post("/api/v1/wallet", json={"name": "Test"}))
+            .raise_for_status()
+            .json()
+        )
+
+        async def call(method, route, payload=None):
+            result = await api.request(method, url + route, json=payload)
+            if result.is_error:
+                raise RuntimeError(
+                    f"{EXT} {route}: {result.status_code} {result.text[:300]}"
+                )
+            return result.json()
+
+        board = await call("GET", "/dashboard")
+        assert "entries" in board, board
+        data = dict(
+            action="create",
+            title="Fixture",
+            wallet=wallet["id"],
+            origin=base,
+            description="Test",
+            amount=10,
+            currency="sat",
+            clientId="test",
+            clientSecret="test",
+            channel="demo",
+        )
+        data["currency"] = "USD"
+        entry = await call("POST", "/manage", data)
+        assert entry["active"], entry
+        path = "/view/" + entry["id"]
+        shown = await call("GET", path)
+        assert (
+            "wallet" not in shown and "secret" not in shown and ("k1" not in shown)
+        ), shown
+        from urllib.parse import parse_qs, urlsplit
+
+        calls = []
+        replies = [401, 429, 200, 503]
+
+        def provider(request):
+            calls.append(request.url.path)
+            if request.url.host == "raw.githubusercontent.com":
+                return httpx.Response(200, json={"extensions": [{"id": "sample"}]})
+            assert request.url.host == "streamlabs.com"
+            if request.url.path.endswith("/token"):
+                body = parse_qs(request.content.decode())
+                initial = body["grant_type"] == ["authorization_code"]
+                if not initial:
+                    assert body["refresh_token"] == ["rotate"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "fake-token" if initial else "new-token",
+                        "refresh_token": "rotate" if initial else "rotated",
+                        "expires_in": 3600,
+                    },
+                )
+            assert request.url.path.endswith("/donations")
+            expected = "fake-token" if len(replies) == 4 else "new-token"
+            assert parse_qs(request.content.decode())["access_token"] == [expected]
+            return httpx.Response(replies.pop(0), json={"donation_id": "mock"})
+
+        def fake_http(**kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(provider))
+
+        mock = patch("lnbits.core.wasm_ext.client.http.SafeHttpClient", fake_http)
+        mock.start()
+        assert (
+            await api.post(
+                url + "/submit/" + entry["id"], json={"sats": 10, "name": "buyer"}
+            )
+        ).status_code == 400
+        auth = await call("POST", "/manage", dict(action="connect", id=entry["id"]))
+        state = parse_qs(urlsplit(auth["url"]).query)["state"][0]
+        callback = "/oauth/" + entry["id"] + "?code=fake&state=" + state
+        assert (await call("GET", callback))["connected"]
+        assert (await api.get(url + callback)).status_code == 400
+        sale = await call(
+            "POST",
+            "/submit/" + entry["id"],
+            dict(
+                rating=500,
+                tag="sample",
+                comment="Good",
+                name="buyer",
+                email="a@example.org",
+                sats=10,
+            ),
+        )
+        assert sale["pr"], sale
+        status = await call("GET", "/receipt/" + sale["id"])
+        assert status["status"] == "pending", status
+        payer = (
+            (await api.post("/api/v1/wallet", json={"name": "Payer"}))
+            .raise_for_status()
+            .json()
+        )
+        (
+            await api.put(
+                "/users/api/v1/balance", json={"id": payer["id"], "amount": 5000}
+            )
+        ).raise_for_status()
+        async with httpx.AsyncClient(
+            base_url=base,
+            headers={"X-Api-Key": payer["adminkey"]},
+            trust_env=False,
+            timeout=30,
+        ) as buyer:
+            (
+                await buyer.post(
+                    "/api/v1/payments", json={"out": True, "bolt11": sale["pr"]}
+                )
+            ).raise_for_status()
+        for attempt in range(25):
+            status = await call("GET", "/receipt/" + sale["id"])
+            if status["status"] == "paid":
+                break
+            await asyncio.sleep(0.1)
+        assert status["status"] == "paid", status
+        assert status == await call("GET", "/receipt/" + sale["id"])
+        print("Verified settlement and stable receipt", EXT, flush=True)
+        assert status["delivery"] == "rejected", status
+        assert calls == ["/api/v1.0/token", "/api/v1.0/donations"] * 2, calls
+        retry = dict(action="retry", id=entry["id"], order=sale["id"])
+        assert (await call("POST", "/manage", retry))["delivery"] == "delivered"
+        assert (await api.post(url + "/manage", json=retry)).status_code == 400
+        assert "rotated" not in json.dumps(await call("GET", "/dashboard"))
+        sale2 = await call(
+            "POST", "/submit/" + entry["id"], {"name": "Pat", "sats": 20}
+        )
+        retry["order"] = sale2["id"]
+        assert (await api.post(url + "/manage", json=retry)).status_code == 400
+        async with httpx.AsyncClient(
+            base_url=base,
+            headers={"X-Api-Key": payer["adminkey"]},
+            trust_env=False,
+            timeout=30,
+        ) as buyer:
+            (
+                await buyer.post(
+                    "/api/v1/payments", json={"out": True, "bolt11": sale2["pr"]}
+                )
+            ).raise_for_status()
+        for _ in range(30):
+            receipt = await call("GET", "/receipt/" + sale2["id"])
+            if receipt["status"] == "paid":
+                break
+            await asyncio.sleep(0.1)
+        assert receipt["delivery"] == "uncertain", receipt
+        assert (await api.post(url + "/manage", json=retry)).status_code == 400
+        assert not replies and len(calls) == 6
+        print(
+            "Verified rotated token, rejected retry, ambiguous delivery and duplicates"
+        )
+        mock.stop()
+        print("Verified owner and public routes", EXT, flush=True)
+        browser = await asyncio.create_subprocess_exec(
+            "node",
+            "dev/browser.mjs",
+            cwd=ROOT,
+            env=dict(
+                os.environ, BASE_URL=base, ADMIN_TOKEN=token, ENTRY_ID=entry["id"]
+            ),
+        )
+        if await browser.wait():
+            raise RuntimeError("Browser verification failed")
+
+
+async def test_server(data):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        os.environ.update(
+            HOST="127.0.0.1",
+            PORT=str(port),
+            LNBITS_BASEURL=base,
+            LNBITS_BACKEND_WALLET_CLASS="FakeWallet",
+            LNBITS_ADMIN_UI="true",
+            LNBITS_ALLOW_NEW_ACCOUNTS="true",
+            LNBITS_DATA_FOLDER=data,
+            LNBITS_DATABASE_URL="",
+            LNBITS_EXTENSIONS_PATH=data,
+            LNBITS_WASM_EXTENSIONS_PATH=f"{data}/wasm_extensions",
+            LNBITS_EXTENSIONS_MANIFESTS=json.dumps(
+                [ORIGINAL_MANIFEST] if ORIGINAL else []
+            ),
+            LNBITS_EXTENSIONS_DEFAULT_INSTALL="[]",
+            LNBITS_WASM_EXTENSIONS_MANIFESTS=json.dumps([SOURCE]),
+            AUTH_HTTPS_ONLY="false",
+            DEBUG="false",
+            LNBITS_ENABLE_LOG_TO_FILE="false",
+        )
+        os.chdir(CORE)
+        sys.path.insert(0, str(CORE))
+        from lnbits.app import create_app
+        from lnbits.settings import settings
+
+        assert Path(settings.lnbits_path).resolve() == CORE / "lnbits"
+        assert settings.lnbits_backend_wallet_class == "FakeWallet"
+        if not PUBLISHED:
+            local_artifacts()
+        from lnbits.core import tasks
+        from lnbits.utils import exchange_rates
+
+        async def test_price(currency):
+            return 100000.0
+
+        async def test_rates(currency):
+            return [("fixture", 100000.0)]
+
+        tasks.btc_price_from_aggregator = exchange_rates.btc_price_from_aggregator = (
+            test_price
+        )
+        tasks.btc_rates = exchange_rates.btc_rates = test_rates
+        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="warning"))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(90):
+                while not server.started:
+                    if serving.done():
+                        raise RuntimeError("Core failed to start")
+                    await asyncio.sleep(0.05)
+            await run_tests(base)
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serving, 15)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as data:
+        asyncio.run(test_server(data))
