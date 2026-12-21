@@ -60,7 +60,11 @@ fn get(table: &str, key: &str, t: Option<&str>) -> Res {
     decode(&serde_json::from_str(&r.data_json.ok_or("Not found")?).map_err(|_| "Invalid row")?)
 }
 fn put(table: &str, v: &V, t: Option<&str>) -> Res<()> {
-    let row = json!({"id":field(v,"id")?,"wallet":text(v,"wallet"),"parent":text(v,"parent"),"provider":text(v,"provider"),"data_json":v.to_string()});
+    let mut row = json!({"id":field(v,"id")?,"wallet":text(v,"wallet"),"parent":text(v,"parent"),"provider":text(v,"provider"),"data_json":v.to_string()});
+    if table == O {
+        row["attempt"] = v["attempt"].clone();
+        row["state"] = v["status"].clone();
+    }
     if !h::storage_set(&h::StorageSetRequest {
         table: table.into(),
         data_json: row.to_string(),
@@ -88,7 +92,7 @@ fn rows(table: &str, filter: V, offset: u32) -> Res<Vec<V>> {
         search_fields: vec![],
         sort_by: "id".into(),
         descending: false,
-        limit: 100,
+        limit: 25,
         offset,
         tx_id: None,
     });
@@ -117,24 +121,51 @@ fn owner_view(mut v: V) -> V {
         "otp",
         "challenge",
         "statusToken",
+        "exchanging",
+        "attempt",
+        "account",
+        "pr",
     ] {
         v.as_object_mut().unwrap().remove(k);
     }
     v
 }
+fn account_changed(e: &V, o: &V) -> bool {
+    e["account"] != o["account"] || e["channel"] != o["channel"]
+}
 fn dashboard(v: V) -> Res {
     let offset = num(&v, "offset").min(1_000_000) as u32;
-    let entries: Vec<_> = rows(E, json!({}), offset)?
-        .into_iter()
-        .map(owner_view)
-        .collect();
-    let orders: Vec<_> = rows(O, json!({}), offset)?
-        .into_iter()
-        .map(owner_view)
-        .collect();
+    let entries = rows(E, json!({}), offset)?;
+    let mut orders = rows(O, json!({}), offset)?;
+    for o in &mut orders {
+        if retryable(o) {
+            let service = entries.iter().find(|e| e["id"] == o["parent"]);
+            let missing;
+            let e = if let Some(e) = service {
+                e
+            } else {
+                missing = get(E, field(o, "parent")?, None)?;
+                &missing
+            };
+            o["canRetry"] = json!(e["active"] == true && e["connected"] == true);
+            if account_changed(e, o) {
+                o["reviewAccount"] = e["account"].clone();
+                o["reviewChannel"] = e["channel"].clone();
+            }
+        }
+    }
+    let entries: Vec<_> = entries.into_iter().map(owner_view).collect();
+    let orders: Vec<_> = orders.into_iter().map(owner_view).collect();
     Ok(json!({"entries":entries,"orders":orders,"wallets":wallet_list()}))
 }
 fn manage(v: V) -> Res {
+    if matches!(text(&v, "action"), "create" | "edit")
+        && (field(&v, "title")?.len() > 140
+            || text(&v, "description").len() > 2000
+            || text(&v, "channel").len() > 64)
+    {
+        return Err("Check title, description and channel lengths");
+    }
     if v["action"] == "create" || (v["action"] == "edit" && !text(&v, "clientSecret").is_empty()) {
         let cur = field(&v, "currency")?.to_uppercase();
         if cur.len() != 3
@@ -173,7 +204,21 @@ fn manage(v: V) -> Res {
             if selected["type"] == "onchain" {
                 e["provider"] = json!("onchain");
             }
+            let chain = text(&v, "chain");
+            if !chain.is_empty() {
+                if e["provider"] == "onchain"
+                    || !wallets
+                        .iter()
+                        .any(|w| w["id"] == chain && w["type"] == "onchain" && w["ready"] == true)
+                {
+                    return Err("Choose a ready on-chain wallet alongside a Lightning wallet");
+                }
+                e["chain"] = json!(chain);
+            }
             configure(&mut e, &v)?;
+            if !chain.is_empty() || selected["type"] == "onchain" {
+                ensure_schedule()?;
+            }
             put(E, &e, None)?;
             Ok(owner_view(e))
         }
@@ -193,6 +238,8 @@ fn manage(v: V) -> Res {
                     "access",
                     "refresh",
                     "oauth",
+                    "exchanging",
+                    "account",
                     "until",
                     "expires",
                     "connected",
@@ -241,6 +288,9 @@ fn run(raw: String, f: fn(V) -> Res, lnurl: bool) -> String {
     json!({"status":status,"headers":{"cache-control":"private, no-store"},"body":body}).to_string()
 }
 impl Guest for Port {
+    fn recover(s: String) -> String {
+        run(s, recover, false)
+    }
     fn manage(s: String) -> String {
         run(s, manage, false)
     }
@@ -306,11 +356,32 @@ fn form(pairs: &[(&str, &str)]) -> String {
 fn admin(v: V) -> Res {
     let key = field(&v, "id")?;
     match text(&v, "action") {
+        "check" => {
+            let order = field(&v, "order")?;
+            let o = get(O, order, None)?;
+            if o["parent"] != key || !matches!(text(&o, "status"), "pending" | "failed") {
+                return Err("No unresolved payment");
+            }
+            if o["provider"] != "onchain" {
+                // Refresh the existing payment, then verify its source binding
+                // with invoice-status before permitting any delivery.
+                h::refresh_payment(&h::RefreshPaymentRequest {
+                    wallet_id: field(&o, "wallet")?.into(),
+                    checking_id: field(&o, "hash")?.into(),
+                });
+            }
+            return receipt(json!({"id":order}));
+        }
         "retry" => {
             let e = active(key)?;
             let o = get(O, field(&v, "order")?, None)?;
             if o["parent"] != key || !retryable(&o) {
                 return Err("Delivery cannot be retried");
+            }
+            if account_changed(&e, &o)
+                && (v["reviewAccount"] != e["account"] || v["reviewChannel"] != e["channel"])
+            {
+                return Err("Account changed. Confirm the new destination before sending");
             }
             return after(&e, &o);
         }
@@ -326,9 +397,25 @@ fn admin(v: V) -> Res {
         }
         "archive" => {
             change(E, key, |e| {
+                if e["active"] == true {
+                    return Err("Pause the service before archiving");
+                }
+                if v["confirmation"] != "ARCHIVE" {
+                    return Err(
+                        "Confirm credentials can be erased and unresolved donations will no longer produce alerts",
+                    );
+                }
                 e["active"] = json!(false);
                 e["archived"] = json!(true);
-                for k in ["access", "refresh", "clientSecret", "oauth", "connected"] {
+                for k in [
+                    "access",
+                    "refresh",
+                    "clientSecret",
+                    "oauth",
+                    "exchanging",
+                    "account",
+                    "connected",
+                ] {
                     e[k] = V::Null;
                 }
                 Ok(())
@@ -346,6 +433,7 @@ fn admin(v: V) -> Res {
             return Err("Disabled");
         }
         e["oauth"] = json!(state);
+        e["exchanging"] = V::Null;
         e["until"] = json!(now() + 600);
         Ok(())
     })?;
@@ -367,6 +455,7 @@ fn authorize(v: V) -> Res {
             return Err("Invalid state");
         }
         e["oauth"] = V::Null;
+        e["exchanging"] = json!(state);
         Ok(())
     })?;
     let data = form(&[
@@ -378,24 +467,92 @@ fn authorize(v: V) -> Res {
     ]);
     let result = token(data)?;
     change(E, key, |e| {
-        if !e["oauth"].is_null() {
+        if e["active"] != true || e["exchanging"] != state {
             return Err("Request superseded");
         }
         e["refresh"] = V::Null;
         save_tokens(e, &result, now())?;
         e["connected"] = json!(true);
+        e["exchanging"] = V::Null;
+        e["account"] = json!(id());
         Ok(())
     })?;
     Ok(json!({"connected":true}))
 }
+fn payment_method<'a>(e: &'a V, method: &str) -> Res<(&'a str, &'static str)> {
+    match (method, e["provider"] == "onchain") {
+        ("lightning" | "", false) => Ok((field(e, "wallet")?, "")),
+        ("onchain" | "", true) => Ok((field(e, "wallet")?, "onchain")),
+        ("onchain", false) => Ok((field(e, "chain")?, "onchain")),
+        _ => Err("Unsupported payment method"),
+    }
+}
+fn attempt_order(attempt: &str, t: Option<&str>) -> Res<Option<V>> {
+    let r = h::storage_get_paginated(&h::StoragePaginatedRequest {
+        table: O.into(),
+        filters_json: json!({"attempt":attempt}).to_string(),
+        search: String::new(),
+        search_fields: vec![],
+        sort_by: "id".into(),
+        descending: false,
+        limit: 1,
+        offset: 0,
+        tx_id: t.map(Into::into),
+    });
+    let page: Vec<V> = serde_json::from_str(&r.rows_json).map_err(|_| "Invalid checkout list")?;
+    page.first().map(decode).transpose()
+}
+fn checkout(e: &V, o: &V) -> Res {
+    if o["status"] == "issuing" {
+        return Err(
+            "Checkout issuance uncertain. Contact the streamer before attempting another donation",
+        );
+    }
+    let key = field(o, "id")?;
+    let mut out = json!({"id":key,"amount":o["amount"],"status":o["status"],"successAction":{"tag":"url","description":"View receipt","url":format!("{}/ext/{APP}/r/{key}",text(e,"origin"))}});
+    if o["status"] == "pending" {
+        out["pr"] = o["pr"].clone();
+    }
+    Ok(out)
+}
+fn same_request(prior: &V, next: &V) -> bool {
+    ["parent", "wallet", "provider", "amount", "attempt"]
+        .iter()
+        .all(|k| prior[k] == next[k])
+        && prior["details"]["name"] == next["details"]["name"]
+        && prior["details"]["message"] == next["details"]["message"]
+}
 fn submit(v: V) -> Res {
-    let e = active(field(&v, "id")?)?;
+    let e = get(E, field(&v, "id")?, None)?;
+    let attempt = field(&v, "attempt")?;
+    if attempt.len() != 32 || !attempt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid checkout attempt");
+    }
+    if v["recoverOnly"] == true {
+        // The private attempt ID may be all that survived a lost response.
+        // Look up an existing receipt without issuing or modifying anything.
+        let prior = attempt_order(attempt, None)?.filter(|o| o["parent"] == e["id"]);
+        return Ok(json!({"id": prior.map(|o|o["id"].clone())}));
+    }
     let sats = bounded(&v, "sats", 100000000)?;
+    let (wallet, provider) = payment_method(&e, text(&v, "method"))?;
+    let name = field(&v, "name")?;
+    let message = text(&v, "comment");
+    if name.chars().count() > 25 || message.chars().count() > 255 {
+        return Err("Name or message too long");
+    }
+    let mut o = json!({"id":id(),"parent":e["id"],"wallet":wallet,"provider":provider,"amount":sats,"msat":sats*1000,"attempt":attempt,"created":now(),"status":"issuing","account":e["account"],"channel":e["channel"],"service":e["title"],"details":{"name":name,"message":message}});
+    if let Some(prior) = attempt_order(attempt, None)? {
+        if !same_request(&prior, &o) {
+            return Err("Checkout details changed. Review the original request first");
+        }
+        return checkout(&e, &prior);
+    }
+    if e["active"] != true || e["connected"] != true {
+        return Err("Service unavailable");
+    }
     if sats < num(&e, "amount") {
         return Err("Below minimum");
-    }
-    if e["connected"] != true {
-        return Err("Connect Streamlabs before accepting donations");
     }
     let currency = field(&e, "currency")?;
     let fiat = lnbits::extension::utils_currencies::sats_to_fiat(
@@ -408,11 +565,49 @@ fn submit(v: V) -> Res {
     if !fiat.is_finite() || fiat <= 0.0 {
         return Err("Donation below currency precision");
     }
-    order(
-        &e,
-        sats,
-        json!({"currency":currency,"fiat":fiat,"name":field(&v,"name")?.chars().take(25).collect::<String>(),"message":text(&v,"comment").chars().take(255).collect::<String>()}),
-    )
+    o["details"]["fiat"] = json!(fiat);
+    o["details"]["currency"] = json!(currency);
+    // Claim the attempt before issuing either payment request. A trap leaves
+    // an issuing record, so a replay cannot create a second payable charge.
+    tx(|t| {
+        let current = get(E, field(&e, "id")?, Some(t))?;
+        if current["active"] != true
+            || current["connected"] != true
+            || current["account"] != e["account"]
+            || current["amount"] != e["amount"]
+            || current["channel"] != e["channel"]
+        {
+            return Err("Service changed. Refresh first");
+        }
+        if attempt_order(attempt, Some(t))?.is_some() {
+            return Err("Checkout in progress. Retry with original details");
+        }
+        put(O, &o, Some(t))
+    })?;
+    issue(&e, &mut o)
+}
+#[test]
+fn checkouts_bind_the_method_and_original_details() {
+    let e = json!({"wallet":"lightning","chain":"chain","origin":"https://example.org"});
+    assert_eq!(payment_method(&e, "lightning"), Ok(("lightning", "")));
+    assert_eq!(payment_method(&e, "onchain"), Ok(("chain", "onchain")));
+    assert!(payment_method(&e, "other").is_err());
+    let mut o = json!({"id":"one","parent":"e","wallet":"chain","provider":"onchain","amount":10,"details":{"name":"S","message":"hi","fiat":10},"attempt":"nonce","status":"issuing","pr":"bitcoin:test"});
+    assert!(checkout(&e, &o).is_err());
+    let mut replay = o.clone();
+    replay["details"]["fiat"] = json!(20);
+    assert!(same_request(&o, &replay));
+    for field in [
+        "parent", "wallet", "provider", "amount", "attempt", "details",
+    ] {
+        let mut bad = replay.clone();
+        bad[field] = V::Null;
+        assert!(!same_request(&o, &bad));
+    }
+    o["status"] = json!("pending");
+    assert_eq!(checkout(&e, &o).unwrap()["pr"], "bitcoin:test");
+    o["status"] = json!("paid");
+    assert!(checkout(&e, &o).unwrap()["pr"].is_null());
 }
 
 fn retryable(o: &V) -> bool {
@@ -457,7 +652,11 @@ fn refresh(e: &V) -> Res {
     ]);
     let r = token(data)?;
     change(E, field(e, "id")?, |current| {
-        if current["access"] != e["access"] || current["active"] != true {
+        if current["access"] != e["access"]
+            || current["account"] != e["account"]
+            || current["refresh"] != e["refresh"]
+            || current["active"] != true
+        {
             return Err("Token changed");
         }
         save_tokens(current, &r, now())
@@ -500,13 +699,22 @@ fn after(e: &V, o: &V) -> Res {
             ("access_token", field(&account, "access")?),
         ]);
         // A trap or timeout after this commit is an ambiguous external effect.
-        change(O, key, |row| {
-            if !retryable(row) {
+        tx(|t| {
+            let current = get(E, field(&account, "id")?, Some(t))?;
+            if current["active"] != true
+                || current["account"] != account["account"]
+                || current["access"] != account["access"]
+                || current["channel"] != account["channel"]
+            {
+                return Err("Account changed. Review donation before retrying");
+            }
+            let mut row = get(O, key, Some(t))?;
+            if !retryable(&row) {
                 return Err("Already attempted");
             }
             row["delivery"] = json!("sending");
-            row["attempts"] = json!(num(row, "attempts") + 1);
-            Ok(())
+            row["attempts"] = json!(num(&row, "attempts") + 1);
+            put(O, &row, Some(t))
         })?;
         let r = post("donations", data);
         let (state, provider) = classify(r.status_code, &r.body);
@@ -557,7 +765,7 @@ fn form_escapes_separators() {
 }
 
 use lnbits::extension::onchain;
-fn reserve_chain(o: &mut V, e: &V) -> Res {
+fn reserve_chain(o: &V, e: &V) -> Res {
     let key = field(o, "id")?.to_owned();
     let r = onchain::reserve_address_public(&onchain::ReservePublicRequest {
         table: O.into(),
@@ -571,18 +779,17 @@ fn reserve_chain(o: &mut V, e: &V) -> Res {
         n / 100000000,
         n % 100000000
     );
-    change(O, &key, |saved| {
+    let saved = change(O, &key, |saved| {
         if saved["status"] != "issuing" {
             return Err("Checkout changed");
         }
         saved["address"] = json!(r.address);
+        saved["pr"] = json!(pr);
         saved["statusToken"] = json!(r.status_token);
         saved["status"] = json!("pending");
         Ok(())
     })?;
-    Ok(
-        json!({"id":key,"pr":pr,"amount":n,"successAction":{"url":format!("{}/ext/streamnotify/r/{key}",text(e,"origin"))}}),
-    )
+    checkout(e, &saved)
 }
 fn confirmed(o: &V) -> Res<bool> {
     let r = onchain::payment_status(&onchain::StatusRequest {
@@ -595,16 +802,12 @@ fn confirmed(o: &V) -> Res<bool> {
     Ok(num(o, "amount") > 0 && r.confirmed_sat >= num(o, "amount"))
 }
 
-fn order(e: &V, amount: u64, details: V) -> Res {
-    if amount == 0 || amount > 2_100_000_000_000_000 {
-        return Err("Invalid invoice amount");
+fn issue(e: &V, o: &mut V) -> Res {
+    if o["provider"] == "onchain" {
+        return reserve_chain(o, e);
     }
-    let mut o = json!({"id":id(),"parent":e["id"],"wallet":e["wallet"],"provider":text(e,"provider"),"amount":amount,"msat":amount*1000,"created":now(),"status":"issuing","details":details});
-    reserve(e, &o)?;
-    if e["provider"] == "onchain" {
-        return reserve_chain(&mut o, e);
-    }
-    let source_id = field(&o, "id")?.to_owned();
+    let amount = num(o, "amount");
+    let source_id = field(o, "id")?.to_owned();
     let memo = field(e, "title")?.to_owned();
     let (hash, pr, msat) = {
         let inv = h::create_invoice_public(&h::InvoicePublicRequest {
@@ -632,9 +835,7 @@ fn order(e: &V, amount: u64, details: V) -> Res {
         *r = o.clone();
         Ok(())
     })?;
-    Ok(
-        json!({"id":source_id,"pr":pr,"amount":amount,"routes":[],"successAction":{"tag":"url","description":"View receipt","url":format!("{}/ext/{APP}/r/{source_id}",text(e,"origin"))}}),
-    )
+    checkout(e, o)
 }
 fn matches(o: &V, event: &V) -> bool {
     event["status"] == "success"
@@ -659,7 +860,7 @@ fn settle(event: V) -> Res {
 fn fulfill(key: &str) -> Res<()> {
     let changed = tx(|t| {
         let mut o = get(O, key, Some(t))?;
-        if o["status"] != "pending" {
+        if !matches!(text(&o, "status"), "pending" | "failed") {
             return Ok(None);
         }
         let e = get(E, field(&o, "parent")?, Some(t))?;
@@ -669,7 +870,11 @@ fn fulfill(key: &str) -> Res<()> {
         put(O, &o, Some(t))?;
         Ok(Some((e, o)))
     })?;
-    if let Some((e, o)) = changed {
+    if let Some((e, o)) = changed
+        && e["active"] == true
+        && e["connected"] == true
+        && !account_changed(&e, &o)
+    {
         after(&e, &o)?;
     }
     Ok(())
@@ -681,7 +886,7 @@ fn receipt(v: V) -> Res {
         fulfill(key)?;
         o = get(O, key, None)?;
     }
-    if o["status"] == "pending" && text(&o, "provider").is_empty() {
+    if matches!(text(&o, "status"), "pending" | "failed") && text(&o, "provider").is_empty() {
         let s = h::invoice_status(&h::InvoiceStatusRequest {
             payment_hash: field(&o, "hash")?.into(),
             source_id: key.into(),
@@ -704,7 +909,11 @@ fn receipt(v: V) -> Res {
         }
     }
     let mut out = json!({"status":o["status"],"amount":o["amount"]});
+    if o["status"] == "pending" {
+        out["pr"] = o["pr"].clone();
+    }
     if o["status"] == "paid" {
+        out["channel"] = o["channel"].clone();
         out["delivery"] = o["delivery"].clone();
     }
     Ok(out)
@@ -730,8 +939,66 @@ fn settlement_is_bound_to_the_invoice() {
 }
 
 fn show(v: V) -> Res {
-    Ok(public(&active(field(&v, "id")?)?))
+    let e = active(field(&v, "id")?)?;
+    let mut out = public(&e);
+    out["methods"] = if e["provider"] == "onchain" {
+        json!(["onchain"])
+    } else if !text(&e, "chain").is_empty() {
+        json!(["lightning", "onchain"])
+    } else {
+        json!(["lightning"])
+    };
+    out["ready"] = json!(e["connected"] == true);
+    Ok(out)
 }
-fn reserve(_: &V, o: &V) -> Res<()> {
-    put(O, o, None)
+
+use lnbits::extension::scheduler;
+fn ensure_schedule() -> Res<()> {
+    let list = scheduler::list_schedules(&scheduler::ListRequest {
+        scope: "user".into(),
+        limit: 100,
+        offset: 0,
+    });
+    let jobs: Vec<V> =
+        serde_json::from_str(&list.schedules_json).map_err(|_| "Invalid schedule list")?;
+    if jobs.iter().any(|j| j["handler"] == "recover") {
+        return Ok(());
+    }
+    scheduler::set_schedule(&scheduler::Settings {
+        id: None,
+        handler: "recover".into(),
+        cron_expression: "* * * * *".into(),
+        timezone: "UTC".into(),
+        payload_json: "{}".into(),
+        enabled: true,
+        scope: "user".into(),
+    });
+    Ok(())
+}
+// Rotate the first checked row so that a stale scanner cannot prevent the
+// next job from processing other donations. Paid alerts are never requeued.
+fn recover(_: V) -> Res {
+    let mut request = h::StoragePaginatedRequest {
+        table: O.into(),
+        filters_json: json!({"provider":"onchain","state":"pending"}).to_string(),
+        search: String::new(),
+        search_fields: vec![],
+        sort_by: "id".into(),
+        descending: false,
+        limit: 1,
+        offset: 0,
+        tx_id: None,
+    };
+    let total = h::storage_get_paginated(&request).total;
+    if total == 0 {
+        return Ok(json!({"checked":0}));
+    }
+    request.offset = (now() / 60 % total) as u32;
+    let r = h::storage_get_paginated(&request);
+    let page: Vec<V> =
+        serde_json::from_str(&r.rows_json).map_err(|_| "Invalid pending donations")?;
+    if let Some(row) = page.first() {
+        receipt(json!({"id":field(row,"id")?}))?;
+    }
+    Ok(json!({"checked":page.len()}))
 }

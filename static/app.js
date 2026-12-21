@@ -1,11 +1,11 @@
 'use strict'
 const { h, ref, createApp } = Vue
-const { call, followTheme } = window.portBridge
+const { call, followTheme, request } = window.portBridge
 const { app, title, fields, customer, notice } = {
   app: 'streamnotify',
   title: 'Stream Notify',
   fields:
-    'title description wallet:wallet clientId clientSecret:password channel currency:text:USD amount:number:10',
+    'title description wallet:wallet chain:chain clientId clientSecret:password channel currency:text:USD amount:number:10',
   customer: 'name comment sats:number:10',
   notice:
     'Connect Streamlabs to receive alerts for confirmed donations. Use test credentials only.',
@@ -17,18 +17,17 @@ const page = ref({}),
   result = ref(null)
 const view = ref('loading'),
   offset = ref(0)
-let key, timer
+let key, timer, sessionKey, attempt
 const url = (id) => origin + '/ext/' + app + '/p/' + id
 const api = (route) => origin + '/api/v1/ext/' + app + route
 const card = (...children) => h('section', children)
 const note = (text) => h('p', text)
-const detail = (x) => h('pre', JSON.stringify(x, null, 2))
 const qr = (value) =>
   h('div', { class: 'qr' }, [
     h(QrcodeVue.default, { value, size: 228, level: 'M' }),
   ])
-const link = (href, label = href) =>
-  h('a', { href, target: '_blank', rel: 'noreferrer noopener' }, label)
+const link = (url, caption) =>
+  button(caption, () => request({ action: 'navigation.open_new_tab', url }))
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -56,6 +55,9 @@ const labels = {
   sats: 'Donation (sats)',
   currency: 'Alert currency',
   comment: 'Message',
+  confirmation: 'Type ARCHIVE to confirm',
+  chain: 'Optional on-chain wallet for Lightning services',
+  method: 'Payment method',
 }
 function form(spec, submit, handler, initial = {}) {
   const inputs = spec
@@ -63,40 +65,38 @@ function form(spec, submit, handler, initial = {}) {
     .filter(Boolean)
     .map((item) => {
       const [name, kind = 'text', fallback = ''] = item.split(':')
+      const wallets = (page.value.wallets || []).filter((w) => w.ready)
       const options =
         kind === 'wallet'
-          ? page.value.wallets.map((w) => [w.id, w.name + ' · ' + w.type])
-          : name === 'stage'
-            ? ['todo', 'doing', 'done'].map((t) => [t, t])
-            : name === 'tag'
-              ? (page.value.tags || []).map((t) => [t, t])
+          ? wallets.map((w) => [w.id, w.name + ' · ' + w.type])
+          : kind === 'chain'
+            ? [
+                ['', 'None'],
+                ...wallets
+                  .filter((w) => w.type === 'onchain')
+                  .map((w) => [w.id, w.name]),
+              ]
+            : kind === 'method'
+              ? page.value.methods.map((m) => [
+                  m,
+                  m === 'lightning' ? 'Lightning' : 'Bitcoin on-chain',
+                ])
               : null
       const props = {
         name,
         type: kind,
         autocomplete: 'off',
-        required:
-          kind !== 'checkbox' &&
-          ![
-            'otp',
-            'words',
-            'description',
-            'comment',
-            'password',
-            'notes',
-            'assignee',
-            'email',
-            'location',
-            'starts',
-          ].includes(name),
+        required: !['description', 'comment', 'chain'].includes(name),
         value: initial[name] ?? fallback,
       }
-      if (kind === 'checkbox') props.checked = initial[name] === true
-      if (kind === 'number') props.min = 0
+      if (kind === 'number') props.min = name === 'sats' ? page.value.amount : 1
+      if (name === 'name') props.maxLength = 25
+      if (name === 'title') props.maxLength = 140
+      if (name === 'comment') props.maxLength = 255
       const input = options
         ? h(
             'select',
-            { name, required: true },
+            { name, required: props.required },
             options.map(([id, text]) =>
               h('option', { value: id, selected: initial[name] === id }, text),
             ),
@@ -199,9 +199,11 @@ function entry(e) {
         h('details', [
           h('summary', 'Remove service'),
           note(
-            'Erases credentials and disables new donations permanently. Reconcile all payments first.',
+            'This permanently erases credentials and stops new donations. Unresolved payments will never deliver alerts after archiving. Reconcile all payments first.',
           ),
-          button('Archive and erase credentials', () => change('archive')),
+          form('confirmation', 'Archive and erase credentials', (values) =>
+            change('archive', values),
+          ),
         ]),
     ],
   )
@@ -211,6 +213,8 @@ function record(o) {
   return card(
     h('strong', o.details?.name || 'Redacted'),
     note(o.details?.message),
+    note(o.service + ' · ' + o.channel),
+    o.details && note(o.details.fiat + ' ' + o.details.currency),
     note(o.amount + ' sats · ' + o.status),
     note(o.id),
     o.delivery &&
@@ -224,15 +228,36 @@ function record(o) {
         'Check Streamlabs before taking action. Delivery may have succeeded.',
       ),
     ['queued', 'rejected', 'reauthorize'].includes(o.delivery) &&
-      button('Retry alert', () => change('retry')),
+      (!o.canRetry
+        ? note('Resume and authorize the service to deliver alerts.')
+        : o.reviewAccount
+          ? h('details', [
+              h('summary', 'Review changed account'),
+              note(
+                'Authorization or channel changed after checkout. Verify that ' +
+                  o.reviewChannel +
+                  ' should receive these donor details.',
+              ),
+              button('Send to current account', () =>
+                action({
+                  action: 'retry',
+                  id: o.parent,
+                  order: o.id,
+                  reviewAccount: o.reviewAccount,
+                  reviewChannel: o.reviewChannel,
+                }),
+              ),
+            ])
+          : button('Retry alert', () => change('retry'))),
     o.delivery === 'delivered' &&
       o.details &&
       button('Remove donor details', () => change('redact')),
-    o.status === 'pending' &&
-      button('Check settlement', async () => {
-        await call('/receipt/' + o.id)
-        await reload()
-      }),
+    o.status === 'issuing' &&
+      note(
+        'Issuance uncertain. Reconcile this identifier with the receiving wallet before proceeding.',
+      ),
+    ['pending', 'failed'].includes(o.status) &&
+      button('Check settlement', () => change('check')),
   )
 }
 function owner() {
@@ -241,17 +266,17 @@ function owner() {
     button('Refresh', reload),
     offset.value > 0 &&
       button('Previous', () => {
-        offset.value -= 100
+        offset.value -= 25
         return reload()
       }),
-    Math.max(entries.length, orders.length) === 100 &&
+    Math.max(entries.length, orders.length) === 25 &&
       button('Next', () => {
-        offset.value += 100
+        offset.value += 25
         return reload()
       }),
     result.value?.url &&
       card(
-        note('Open this authorization URL in a new tab'),
+        link(result.value.url, 'Authorize in a new tab'),
         h('code', result.value.url),
       ),
     h('div', { class: 'columns' }, [
@@ -266,7 +291,39 @@ function owner() {
         ),
         ...entries.map(entry),
       ]),
-      h('div', [h('h2', 'Donations'), ...orders.map(record)]),
+      h('div', [
+        h('h2', 'Donations'),
+        orders.length > 0 &&
+          button('Export this page', () =>
+            request({
+              action: 'ui.download_csv',
+              filename: 'donations.csv',
+              columns: [
+                'Service',
+                'Channel',
+                'Name',
+                'Message',
+                'Sats',
+                'Amount',
+                'Currency',
+                'Payment',
+                'Delivery',
+              ],
+              rows: orders.map((o) => [
+                o.service,
+                o.channel,
+                o.details?.name || '',
+                o.details?.message || '',
+                o.amount,
+                o.details?.fiat ?? '',
+                o.details?.currency || '',
+                o.status,
+                o.delivery || '',
+              ]),
+            }),
+          ),
+        ...orders.map(record),
+      ]),
     ]),
   ]
 }
@@ -275,24 +332,40 @@ async function poll() {
   const status = await call('/receipt/' + key)
   page.value = status
   if (status.status === 'pending') timer = setTimeout(() => run(poll), 3000)
+  else if (sessionKey && ['paid', 'failed'].includes(status.status)) {
+    await request({ action: 'storage.session.set', key: sessionKey, value: '' })
+  }
 }
 async function order(values) {
-  result.value = await call('/submit/' + key, 'POST', values)
-  if (result.value.published) {
-    await reload()
-    return
-  }
+  attempt ||= crypto.randomUUID().replaceAll('-', '')
+  await request({
+    action: 'storage.session.set',
+    key: sessionKey,
+    value: attempt,
+  })
+  result.value = await call('/submit/' + key, 'POST', { ...values, attempt })
   key = result.value.id
   view.value = 'receipt'
-  page.value = { status: 'pending' }
+  page.value = result.value
+  await request({
+    action: 'storage.session.set',
+    key: sessionKey,
+    value: 'receipt:' + key,
+  })
   await poll()
 }
 function receipt() {
   const s = page.value,
-    invoice = result.value?.pr
+    invoice = s.pr
   return card(
     h('h2', s.status || 'Checking payment'),
-    s.status === 'pending' && [
+    s.status === 'issuing' && [
+      note(
+        'Checkout issuance uncertain. Check again or contact the streamer before paying.',
+      ),
+      button('Check payment', poll),
+    ],
+    (!s.status || s.status === 'pending') && [
       invoice &&
         (invoice.startsWith('https://')
           ? link(invoice, 'Open checkout')
@@ -300,16 +373,23 @@ function receipt() {
             ? [qr(invoice), note(invoice)]
             : [
                 qr(invoice),
-                link('lightning:' + invoice, 'Pay with Lightning'),
-                h('details', [h('summary', 'Invoice'), note(invoice)]),
+                note('Pay with Lightning'),
+                h('details', [
+                  h('summary', 'Invoice'),
+                  h('code', { class: 'invoice' }, invoice),
+                ]),
               ]),
       button('Check payment', poll),
     ],
-    result.value?.successAction &&
-      h('details', [
-        h('summary', 'Save receipt link'),
-        note(result.value.successAction.url),
-      ]),
+    h('details', [
+      h('summary', 'Save private receipt link'),
+      note(origin + '/ext/' + app + '/r/' + key),
+    ]),
+    s.channel &&
+      link(
+        'https://www.twitch.tv/' + encodeURIComponent(s.channel),
+        'Back to stream',
+      ),
 
     s.confirmation && note(s.confirmation),
     s.delivery && note('Streamlabs alert · ' + s.delivery),
@@ -322,17 +402,21 @@ function customerPage() {
       h('h2', p.title),
       note(p.description),
       note('Donate to ' + p.channel + ' · ' + p.amount + ' sats minimum'),
-      form(customer, 'Create invoice', order, {
-        sats: p.amount,
-        name: 'Anonymous',
-      }),
+      p.ready
+        ? form('method:method ' + customer, 'Create invoice', order, {
+            sats: p.amount,
+            name: 'Anonymous',
+          })
+        : note(
+            'The streamer must authorize Streamlabs before accepting donations.',
+          ),
     ),
   ]
 }
 createApp({
   render: () =>
     h('main', [
-      h('small', 'LNbits · FakeWallet sandbox'),
+      h('small', 'LNbits · Use only with FakeWallet'),
       h('h1', title),
       view.value === 'owner' && note(notice),
       error.value && h('aside', { role: 'alert' }, error.value),
@@ -350,6 +434,32 @@ createApp({
 run(async () => {
   const context = await followTheme()
   key = context.routeParams?.receipt || context.routeParams?.id
+  if (context.public && context.routeParams?.id) {
+    sessionKey = 'donation.' + key
+    const saved = await request({
+      action: 'storage.session.get',
+      key: sessionKey,
+    })
+    if (saved.value.startsWith('receipt:')) {
+      key = saved.value.slice(8)
+      view.value = 'receipt'
+      await poll()
+      return
+    }
+    attempt = saved.value
+    if (attempt) {
+      const prior = await call('/submit/' + key, 'POST', {
+        attempt,
+        recoverOnly: true,
+      })
+      if (prior.id) {
+        key = prior.id
+        view.value = 'receipt'
+        await poll()
+        return
+      }
+    }
+  }
   if (context.public && context.routeParams?.receipt) {
     view.value = 'receipt'
     await poll()

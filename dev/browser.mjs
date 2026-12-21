@@ -74,13 +74,41 @@ async function management(frame) {
     .waitFor()
 }
 
-async function customer(frame) {
+async function customer(frame, width, page) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
   await frame.getByLabel('Name', { exact: true }).fill('Streamer')
   await frame.getByLabel('Donation (sats)').fill('100')
+  const submission = page.waitForRequest(
+    (req) => req.method() === 'POST' && req.url().endsWith('/submit/' + id),
+  )
   await frame.getByRole('button', { name: 'Create invoice' }).click()
+  const attempt = (await submission).postDataJSON().attempt
+  assert.match(attempt, /^[a-f0-9]{32}$/)
   await frame.getByText('Pay with Lightning').waitFor()
   await frame.getByRole('button', { name: 'Check payment' }).click()
+  const payment = await frame.locator('code.invoice').textContent()
+  assert.ok(payment.startsWith('ln'))
+  await frame.locator('canvas').waitFor()
+  if (width === 390) {
+    // Simulate a lost POST result, with only the attempt surviving a reload.
+    await page.evaluate(
+      ({ id, attempt }) =>
+        sessionStorage.setItem(
+          'lnbits.ext.session.streamnotify.donation.' + id,
+          attempt,
+        ),
+      { id, attempt },
+    )
+  }
+  await page.reload()
+  await frame.getByText('Pay with Lightning').waitFor()
+  assert.equal(await frame.locator('code.invoice').textContent(), payment)
+  await frame.getByText('Save private receipt link').click()
+  const href = await frame.getByText('/ext/streamnotify/r/').innerText()
+  assert.ok(href.startsWith(base + '/ext/streamnotify/r/'))
+  await page.goto(href)
+  await frame.getByText('Pay with Lightning').waitFor()
+  assert.equal(await frame.locator('code.invoice').textContent(), payment)
 }
 
 try {

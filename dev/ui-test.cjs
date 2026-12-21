@@ -22,12 +22,11 @@ async function check(route) {
     title: 'Fixture',
     active: true,
     amount: 10,
-    tags: ['test'],
-    tasks: [],
-    reviews: [],
-    average: 0,
+    methods: ['lightning', 'onchain'],
+    ready: true,
   }
   const bridge = {
+    request: async () => ({ value: '' }),
     followTheme: async () => ({
       public: !owner,
       routeParams: owner
@@ -41,7 +40,9 @@ async function check(route) {
         return {
           entries: [entry],
           orders: [{ parent: entry.id, id: 'order', status: 'paid' }],
-          wallets: [{ id: 'one', name: 'test', type: 'lightning' }],
+          wallets: [
+            { id: 'one', name: 'test', type: 'lightning', ready: true },
+          ],
         }
       if (url === '/view/fixture') return entry
       if (url === '/receipt/receipt')

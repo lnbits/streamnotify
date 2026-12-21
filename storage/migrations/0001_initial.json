@@ -50,6 +50,14 @@
         {
           "name": "data_json",
           "type": "string"
+        },
+        {
+          "name": "attempt",
+          "type": "string"
+        },
+        {
+          "name": "state",
+          "type": "string"
         }
       ]
     }

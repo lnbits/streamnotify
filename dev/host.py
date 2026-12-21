@@ -9,8 +9,10 @@ import secrets
 import socket
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 from zipfile import ZipFile
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 import httpx
 import uvicorn
 
@@ -130,12 +132,14 @@ async def run_tests(base):
             origin=base,
             description="Test",
             amount=10,
-            currency="sat",
+            currency="USD",
             clientId="test",
             clientSecret="test",
             channel="demo",
         )
-        data["currency"] = "USD"
+        assert (
+            await api.post(url + "/manage", json=dict(data, title="x" * 513))
+        ).status_code == 400
         entry = await call("POST", "/manage", data)
         assert entry["active"], entry
         path = "/view/" + entry["id"]
@@ -167,8 +171,14 @@ async def run_tests(base):
                     },
                 )
             assert request.url.path.endswith("/donations")
-            expected = "fake-token" if len(replies) == 4 else "new-token"
-            assert parse_qs(request.content.decode())["access_token"] == [expected]
+            body = parse_qs(request.content.decode())
+            expected = (
+                "fake-token"
+                if len(replies) == 4 or body["name"] in (["Chain"], ["Reauth"])
+                else "new-token"
+            )
+            assert body["access_token"] == [expected]
+            assert body["currency"] == ["USD"]
             return httpx.Response(replies.pop(0), json={"donation_id": "mock"})
 
         def fake_http(**kwargs):
@@ -178,7 +188,8 @@ async def run_tests(base):
         mock.start()
         assert (
             await api.post(
-                url + "/submit/" + entry["id"], json={"sats": 10, "name": "buyer"}
+                url + "/submit/" + entry["id"],
+                json={"sats": 10, "name": "buyer", "attempt": secrets.token_hex(16)},
             )
         ).status_code == 400
         auth = await call("POST", "/manage", dict(action="connect", id=entry["id"]))
@@ -186,21 +197,42 @@ async def run_tests(base):
         callback = "/oauth/" + entry["id"] + "?code=fake&state=" + state
         assert (await call("GET", callback))["connected"]
         assert (await api.get(url + callback)).status_code == 400
-        sale = await call(
-            "POST",
-            "/submit/" + entry["id"],
-            dict(
-                rating=500,
-                tag="sample",
-                comment="Good",
-                name="buyer",
-                email="a@example.org",
-                sats=10,
-            ),
+        submit = "/submit/" + entry["id"]
+        payload = dict(
+            comment="Good", name="buyer", sats=10, attempt=secrets.token_hex(16)
         )
-        assert sale["pr"], sale
+        assert (
+            await api.post(url + submit, json=dict(payload, attempt="weak"))
+        ).status_code == 400
+        recovery = dict(attempt=payload["attempt"], recoverOnly=True)
+        assert await call("POST", submit, recovery) == {"id": None}
+        # A concurrent retry may see an in-progress request or the saved checkout.
+        race = await asyncio.gather(
+            *(api.post(url + submit, json=payload) for _ in range(2))
+        )
+        assert all(r.status_code in (200, 400) for r in race)
+        results = [r.json() for r in race if r.status_code == 200]
+        sale = results[0]
+        assert sale["pr"] and all(r == sale for r in results)
+        assert sale == await call("POST", submit, payload)
+        assert await call("POST", submit, recovery) == {"id": sale["id"]}
+        assert (
+            await api.post(url + submit, json=dict(payload, sats=11))
+        ).status_code == 400
+        assert (
+            await api.post(url + submit, json=dict(payload, comment="Changed"))
+        ).status_code == 400
+        assert (
+            await api.post(url + submit, json=dict(payload, method="onchain"))
+        ).status_code == 400
+        board = await call("GET", "/dashboard")
+        assert len(board["orders"]) == 1 and "attempt" not in board["orders"][0]
         status = await call("GET", "/receipt/" + sale["id"])
-        assert status["status"] == "pending", status
+        assert status["status"] == "pending" and status["pr"] == sale["pr"], status
+        checked = await call(
+            "POST", "/manage", dict(action="check", id=entry["id"], order=sale["id"])
+        )
+        assert checked == status
         payer = (
             (await api.post("/api/v1/wallet", json={"name": "Payer"}))
             .raise_for_status()
@@ -224,11 +256,14 @@ async def run_tests(base):
             ).raise_for_status()
         for attempt in range(25):
             status = await call("GET", "/receipt/" + sale["id"])
-            if status["status"] == "paid":
+            if status["status"] == "paid" and status.get("delivery") == "rejected":
                 break
             await asyncio.sleep(0.1)
         assert status["status"] == "paid", status
         assert status == await call("GET", "/receipt/" + sale["id"])
+        assert "pr" not in status
+        replay = await call("POST", submit, payload)
+        assert replay["id"] == sale["id"] and "pr" not in replay
         print("Verified settlement and stable receipt", EXT, flush=True)
         assert status["delivery"] == "rejected", status
         assert calls == ["/api/v1.0/token", "/api/v1.0/donations"] * 2, calls
@@ -237,7 +272,9 @@ async def run_tests(base):
         assert (await api.post(url + "/manage", json=retry)).status_code == 400
         assert "rotated" not in json.dumps(await call("GET", "/dashboard"))
         sale2 = await call(
-            "POST", "/submit/" + entry["id"], {"name": "Pat", "sats": 20}
+            "POST",
+            "/submit/" + entry["id"],
+            {"name": "Pat", "sats": 20, "attempt": secrets.token_hex(16)},
         )
         retry["order"] = sale2["id"]
         assert (await api.post(url + "/manage", json=retry)).status_code == 400
@@ -254,7 +291,7 @@ async def run_tests(base):
             ).raise_for_status()
         for _ in range(30):
             receipt = await call("GET", "/receipt/" + sale2["id"])
-            if receipt["status"] == "paid":
+            if receipt["status"] == "paid" and receipt.get("delivery") == "uncertain":
                 break
             await asyncio.sleep(0.1)
         assert receipt["delivery"] == "uncertain", receipt
@@ -263,6 +300,178 @@ async def run_tests(base):
         print(
             "Verified rotated token, rejected retry, ambiguous delivery and duplicates"
         )
+        # Simulate a scanner and wallet inventory. Keep core owner, checkout
+        # and status-token authorization, including snapshot and amount checks.
+        from lnbits.core.wasm_ext.api import onchain
+        from lnbits.core.crud.wallets import get_wallets, get_wallet
+
+        owned = await get_wallet(wallet["id"])
+        clock = int(time.time())
+        chain = SimpleNamespace(
+            id="chain-test",
+            user=owned.user,
+            name="On-chain simulator",
+            currency=None,
+            deleted=False,
+            is_onchain_wallet=True,
+            wallet_type="onchain",
+            onchain_network="regtest",
+            onchain_wallet_kind="watch-only",
+            adminkey="fixture",
+            onchain_meta=SimpleNamespace(
+                masterpub="fixture", sync_error=None, sync_checked_at=clock
+            ),
+        )
+        address = SimpleNamespace(
+            id="fixture-address",
+            address="mock-regtest-address",
+            walet_id=chain.id,
+            branch_index=0,
+            has_activity=False,
+        )
+        snapshot = SimpleNamespace(
+            address_id=address.id, checked_at=clock, transactions=[]
+        )
+
+        async def wallets(*args, **kwargs):
+            return [*(await get_wallets(*args, **kwargs)), chain]
+
+        allocate = AsyncMock(return_value=address)
+        with (
+            patch("lnbits.core.crud.wallets.get_wallets", wallets),
+            patch.object(onchain, "require_onchain_payments", AsyncMock()),
+            patch.object(onchain, "get_onchain_wallet", AsyncMock(return_value=chain)),
+            patch.object(onchain, "get_fresh_address", allocate),
+            patch.object(onchain, "get_address_by_id", AsyncMock(return_value=address)),
+            patch.object(
+                onchain, "get_onchain_sync_status", AsyncMock(return_value={})
+            ),
+            patch.object(
+                onchain, "get_address_snapshot", AsyncMock(return_value=snapshot)
+            ),
+            patch.object(onchain, "address_script", return_value=b"fixture"),
+        ):
+            from lnbits.core.crud.scheduler import get_scheduled_jobs_paginated
+            from lnbits.core.wasm_ext.wasm.scheduler import dispatch_wasm_schedule
+
+            mixed = await call(
+                "POST", "/manage", dict(data, title="Chain test", chain=chain.id)
+            )
+            key = mixed["id"]
+            donation = "/submit/" + key
+            view = await call("GET", "/view/" + key)
+            assert await call("POST", donation, recovery) == {"id": None}
+            assert view["methods"] == ["lightning", "onchain"] and "chain" not in view
+            auth = await call("POST", "/manage", dict(action="connect", id=key))
+            state = parse_qs(urlsplit(auth["url"]).query)["state"][0]
+            callback = "/oauth/" + key + "?code=fake&state=" + state
+            assert (await call("GET", callback))["connected"]
+            replies.append(200)
+            checkout = dict(
+                name="Chain", sats=10, method="onchain", attempt=secrets.token_hex(16)
+            )
+            item = await call("POST", donation, checkout)
+            assert item == await call("POST", donation, checkout)
+            assert (
+                await api.post(url + donation, json=dict(checkout, method="lightning"))
+            ).status_code == 400
+            assert item["pr"] == "bitcoin:mock-regtest-address?amount=0.00000010"
+            path = "/receipt/" + item["id"]
+            receipt = await call("GET", path)
+            assert receipt["status"] == "pending" and receipt["pr"] == item["pr"]
+            assert "statusToken" not in receipt
+            snapshot.transactions.append(
+                dict(
+                    txid="1" * 64,
+                    status=dict(confirmed=False),
+                    vout=[dict(value=10, scriptpubkey_address=address.address)],
+                )
+            )
+            check = dict(action="check", id=key, order=item["id"])
+            assert (await call("POST", "/manage", check))["status"] == "pending"
+            assert (
+                await api.post(url + "/manage", json=dict(check, id=entry["id"]))
+            ).status_code == 400
+            snapshot.transactions[0]["status"] = dict(confirmed=True, block_height=1)
+            snapshot.transactions[0]["vout"][0]["value"] = 9
+            jobs = await get_scheduled_jobs_paginated("extension:" + EXT, owned.user)
+            assert len(jobs.data) == 1
+            await dispatch_wasm_schedule(jobs.data[0])
+            assert (await call("GET", path))["status"] == "pending"
+            assert replies == [200]
+            snapshot.transactions[0]["vout"][0]["value"] = 10
+            await dispatch_wasm_schedule(jobs.data[0])
+            await dispatch_wasm_schedule(jobs.data[0])
+            assert not replies and len(calls) == 8
+            receipt = await call("GET", path)
+            assert receipt["delivery"] == "delivered" and "pr" not in receipt
+            assert receipt == await call("GET", path)
+            assert "pr" not in await call("POST", donation, checkout)
+            assert allocate.await_count == 1 and len(calls) == 8
+            row = await call(
+                "POST", "/manage", dict(action="redact", id=key, order=item["id"])
+            )
+            assert row["details"] is None and "statusToken" not in row
+            assert (await api.post(url + donation, json=checkout)).status_code == 400
+            assert allocate.await_count == 1
+            assert (
+                await api.post(url + "/manage", json=dict(action="archive", id=key))
+            ).status_code == 400
+            await call("POST", "/manage", dict(action="toggle", id=key))
+            assert (
+                await api.post(url + "/manage", json=dict(action="archive", id=key))
+            ).status_code == 400
+            await call(
+                "POST",
+                "/manage",
+                dict(action="archive", id=key, confirmation="ARCHIVE"),
+            )
+            assert (
+                await api.post(url + "/manage", json=dict(action="toggle", id=key))
+            ).status_code == 400
+        print(
+            "Verified scheduled on-chain settlement, dual-method binding, receipt reuse and redaction",
+            flush=True,
+        )
+        # A new authorization may belong to a different streamer. Never send
+        # details from an earlier checkout without explicit owner review.
+        sale3 = await call(
+            "POST", submit, dict(name="Reauth", sats=10, attempt=secrets.token_hex(16))
+        )
+        auth = await call("POST", "/manage", dict(action="connect", id=entry["id"]))
+        state = parse_qs(urlsplit(auth["url"]).query)["state"][0]
+        callback = "/oauth/" + entry["id"] + "?code=fake&state=" + state
+        assert (await call("GET", callback))["connected"]
+        async with httpx.AsyncClient(
+            base_url=base,
+            headers={"X-Api-Key": payer["adminkey"]},
+            trust_env=False,
+            timeout=30,
+        ) as buyer:
+            (
+                await buyer.post(
+                    "/api/v1/payments", json={"out": True, "bolt11": sale3["pr"]}
+                )
+            ).raise_for_status()
+        for _ in range(25):
+            status = await call("GET", "/receipt/" + sale3["id"])
+            if status["status"] == "paid":
+                break
+            await asyncio.sleep(0.1)
+        assert status["delivery"] == "queued" and len(calls) == 9
+        retry = dict(action="retry", order=sale3["id"], id=entry["id"])
+        assert (await api.post(url + "/manage", json=retry)).status_code == 400
+        board = await call("GET", "/dashboard")
+        row = next(o for o in board["orders"] if o["id"] == sale3["id"])
+        assert row["reviewChannel"] == "demo" and row["reviewAccount"]
+        replies.append(200)
+        retry.update(
+            reviewAccount=row["reviewAccount"], reviewChannel=row["reviewChannel"]
+        )
+        assert (await call("POST", "/manage", retry))["delivery"] == "delivered"
+        assert not replies and len(calls) == 10
+        assert (await api.post(url + "/manage", json=retry)).status_code == 400
+        print("Verified explicit review after reauthorization", flush=True)
         mock.stop()
         print("Verified owner and public routes", EXT, flush=True)
         browser = await asyncio.create_subprocess_exec(

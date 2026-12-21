@@ -1,6 +1,9 @@
 package lnbits:extension;
 
 interface host {
+  record refresh-payment-request { wallet-id: string, checking-id: string }
+  record refresh-payment-response { checking-id: string, payment-hash: string, status: string, amount-msat: u64, fee-msat: u64, pending: bool, success: bool }
+  refresh-payment: func(request: refresh-payment-request) -> refresh-payment-response;
   record transaction { tx-id: string }
   record outcome { ok: bool }
   storage-start-transaction: func() -> transaction;
@@ -75,7 +78,21 @@ interface utils-currencies {
   fiat-to-sats: func(request: conversion) -> converted;
 }
 
+interface scheduler {
+  record settings {
+    id: option<string>, handler: string, cron-expression: string, timezone: string,
+    payload-json: string, enabled: bool, scope: string
+  }
+  record job { schedule-json: string }
+  record list-request { scope: string, limit: u32, offset: u32 }
+  record job-list { schedules-json: string }
+  set-schedule: func(request: settings) -> job;
+  list-schedules: func(request: list-request) -> job-list;
+}
+
 world streamnotify {
+  import scheduler;
+  export recover: func(input: string) -> string;
   import host;
   import onchain;
   import utils-currencies;

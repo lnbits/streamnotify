@@ -160,6 +160,22 @@
     {
       "id": "onchain.payments.read",
       "description": "Check confirmation of a saved donation address."
+    },
+    {
+      "id": "wallet.payments.refresh",
+      "description": "Check an existing donation invoice with the receiving wallet on request."
+    },
+    {
+      "id": "scheduler.user",
+      "description": "Check on-chain donation confirmations once a minute for the receiving account.",
+      "policies": [
+        {
+          "handler": "recover",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        }
+      ]
     }
   ],
   "wasm": {
@@ -199,6 +215,11 @@
       },
       {
         "name": "settle",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "recover",
         "visibility": "event",
         "sync": true
       }
