@@ -217,6 +217,17 @@ function record(o) {
     o.details && note(o.details.fiat + ' ' + o.details.currency),
     note(o.amount + ' sats · ' + o.status),
     note(o.id),
+    o.status === 'pending' &&
+      o.depositSeen &&
+      note(
+        o.received +
+          ' sats seen, ' +
+          o.confirmed +
+          ' confirmed. Check this address before taking action.',
+      ),
+    o.status === 'pending' &&
+      o.review &&
+      note('Payment state uncertain. Inspect the wallet ledger.'),
     o.delivery &&
       note(
         'Streamlabs · ' +
@@ -329,7 +340,14 @@ function owner() {
 }
 async function poll() {
   clearTimeout(timer)
-  const status = await call('/receipt/' + key)
+  let status
+  try {
+    status = await call('/receipt/' + key)
+  } catch (error) {
+    // A disconnected or stale scan cannot authorize another payment.
+    page.value = { status: 'pending', review: true }
+    throw error
+  }
   page.value = status
   if (status.status === 'pending') timer = setTimeout(() => run(poll), 3000)
   else if (sessionKey && ['paid', 'failed'].includes(status.status)) {
@@ -346,7 +364,7 @@ async function order(values) {
   result.value = await call('/submit/' + key, 'POST', { ...values, attempt })
   key = result.value.id
   view.value = 'receipt'
-  page.value = result.value
+  page.value = { status: 'pending' }
   await request({
     action: 'storage.session.set',
     key: sessionKey,
@@ -365,6 +383,19 @@ function receipt() {
       ),
       button('Check payment', poll),
     ],
+    s.review &&
+      note(
+        'Payment state uncertain. Do not send again. Check your wallet or contact the streamer.',
+      ),
+    s.received != null &&
+      note(
+        s.received +
+          ' of ' +
+          s.amount +
+          ' sats seen, ' +
+          s.confirmed +
+          ' confirmed. Do not send again. Contact the streamer for partial or missing payments.',
+      ),
     (!s.status || s.status === 'pending') && [
       invoice &&
         (invoice.startsWith('https://')

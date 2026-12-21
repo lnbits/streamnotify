@@ -511,7 +511,14 @@ fn checkout(e: &V, o: &V) -> Res {
     let key = field(o, "id")?;
     let mut out = json!({"id":key,"amount":o["amount"],"status":o["status"],"successAction":{"tag":"url","description":"View receipt","url":format!("{}/ext/{APP}/r/{key}",text(e,"origin"))}});
     if o["status"] == "pending" {
-        out["pr"] = o["pr"].clone();
+        if o["depositSeen"] == true {
+            out["received"] = o["received"].clone();
+            out["confirmed"] = o["confirmed"].clone();
+        } else if o["review"] == true {
+            out["review"] = json!(true);
+        } else {
+            out["pr"] = o["pr"].clone();
+        }
     }
     Ok(out)
 }
@@ -546,7 +553,10 @@ fn submit(v: V) -> Res {
         if !same_request(&prior, &o) {
             return Err("Checkout details changed. Review the original request first");
         }
-        return checkout(&e, &prior);
+        // An event may have been missed while the donor was away. Recheck
+        // settlement before returning a stored invoice or address.
+        let current = checked_order(field(&prior, "id")?)?;
+        return checkout(&e, &current);
     }
     if e["active"] != true || e["connected"] != true {
         return Err("Service unavailable");
@@ -606,6 +616,9 @@ fn checkouts_bind_the_method_and_original_details() {
     }
     o["status"] = json!("pending");
     assert_eq!(checkout(&e, &o).unwrap()["pr"], "bitcoin:test");
+    o["depositSeen"] = json!(true);
+    assert!(checkout(&e, &o).unwrap()["pr"].is_null());
+    o["depositSeen"] = json!(false);
     o["status"] = json!("paid");
     assert!(checkout(&e, &o).unwrap()["pr"].is_null());
 }
@@ -791,7 +804,7 @@ fn reserve_chain(o: &V, e: &V) -> Res {
     })?;
     checkout(e, &saved)
 }
-fn confirmed(o: &V) -> Res<bool> {
+fn chain_status(o: &V) -> Res {
     let r = onchain::payment_status(&onchain::StatusRequest {
         wallet_id: field(o, "wallet")?.into(),
         source_id: field(o, "parent")?.into(),
@@ -799,7 +812,25 @@ fn confirmed(o: &V) -> Res<bool> {
         address: field(o, "address")?.into(),
         status_token: Some(field(o, "statusToken")?.into()),
     });
-    Ok(num(o, "amount") > 0 && r.confirmed_sat >= num(o, "amount"))
+    let key = field(o, "id")?;
+    if num(o, "amount") > 0 && r.confirmed_sat >= num(o, "amount") {
+        fulfill(key)?;
+    } else if (r.received_sat > 0 || o["depositSeen"] == true)
+        && (num(o, "received") != r.received_sat || num(o, "confirmed") != r.confirmed_sat)
+    {
+        // Once any deposit appears, never present the full charge again,
+        // even if replacement or reorganization later removes that payment.
+        change(O, key, |current| {
+            if current["status"] == "pending" && num(current, "scan") <= r.checked_at {
+                current["depositSeen"] = json!(true);
+                current["received"] = json!(r.received_sat);
+                current["confirmed"] = json!(r.confirmed_sat);
+                current["scan"] = json!(r.checked_at);
+            }
+            Ok(())
+        })?;
+    }
+    get(O, key, None)
 }
 
 fn issue(e: &V, o: &mut V) -> Res {
@@ -879,38 +910,52 @@ fn fulfill(key: &str) -> Res<()> {
     }
     Ok(())
 }
-fn receipt(v: V) -> Res {
-    let key = field(&v, "id")?;
-    let mut o = get(O, key, None)?;
-    if o["status"] == "pending" && o["provider"] == "onchain" && confirmed(&o)? {
-        fulfill(key)?;
-        o = get(O, key, None)?;
+fn checked_order(key: &str) -> Res {
+    let o = get(O, key, None)?;
+    if o["status"] == "pending" && o["provider"] == "onchain" {
+        return chain_status(&o);
     }
     if matches!(text(&o, "status"), "pending" | "failed") && text(&o, "provider").is_empty() {
         let s = h::invoice_status(&h::InvoiceStatusRequest {
             payment_hash: field(&o, "hash")?.into(),
             source_id: key.into(),
         });
-        if s.failed && !s.pending && !s.paid {
-            o = change(O, key, |row| {
+        let exact = i128::from(s.amount_msat) == i128::from(num(&o, "msat"));
+        if s.paid && !s.failed && !s.pending && exact {
+            fulfill(key)?;
+        } else if s.failed && !s.pending && !s.paid {
+            change(O, key, |row| {
                 if row["status"] == "pending" {
                     row["status"] = json!("failed");
                 }
                 Ok(())
             })?;
+        } else if !s.pending || s.failed || s.paid || !exact {
+            change(O, key, |row| {
+                if row["status"] == "pending" {
+                    row["review"] = json!(true);
+                }
+                Ok(())
+            })?;
         }
-        if s.paid
-            && !s.failed
-            && !s.pending
-            && i128::from(s.amount_msat) == i128::from(num(&o, "msat"))
-        {
-            fulfill(key)?;
-            o = get(O, key, None)?;
-        }
+        // A concurrent invoice-paid event can change the stored state while
+        // we ask core. Return the committed state, not the pre-check snapshot.
+        return get(O, key, None);
     }
+    Ok(o)
+}
+fn receipt(v: V) -> Res {
+    let o = checked_order(field(&v, "id")?)?;
     let mut out = json!({"status":o["status"],"amount":o["amount"]});
     if o["status"] == "pending" {
-        out["pr"] = o["pr"].clone();
+        if o["depositSeen"] == true {
+            out["received"] = o["received"].clone();
+            out["confirmed"] = o["confirmed"].clone();
+        } else if o["review"] == true {
+            out["review"] = json!(true);
+        } else {
+            out["pr"] = o["pr"].clone();
+        }
     }
     if o["status"] == "paid" {
         out["channel"] = o["channel"].clone();

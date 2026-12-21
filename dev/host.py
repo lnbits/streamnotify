@@ -174,7 +174,8 @@ async def run_tests(base):
             body = parse_qs(request.content.decode())
             expected = (
                 "fake-token"
-                if len(replies) == 4 or body["name"] in (["Chain"], ["Reauth"])
+                if len(replies) == 4
+                or body["name"] in (["Chain"], ["Reauth"], ["Streamer"])
                 else "new-token"
             )
             assert body["access_token"] == [expected]
@@ -388,7 +389,10 @@ async def run_tests(base):
                 )
             )
             check = dict(action="check", id=key, order=item["id"])
-            assert (await call("POST", "/manage", check))["status"] == "pending"
+            waiting = await call("POST", "/manage", check)
+            assert waiting["status"] == "pending" and waiting["received"] == 10
+            assert waiting["confirmed"] == 0 and "pr" not in waiting
+            assert "pr" not in await call("POST", donation, checkout)
             assert (
                 await api.post(url + "/manage", json=dict(check, id=entry["id"]))
             ).status_code == 400
@@ -397,7 +401,16 @@ async def run_tests(base):
             jobs = await get_scheduled_jobs_paginated("extension:" + EXT, owned.user)
             assert len(jobs.data) == 1
             await dispatch_wasm_schedule(jobs.data[0])
-            assert (await call("GET", path))["status"] == "pending"
+            part = await call("GET", path)
+            assert (
+                part["status"] == "pending"
+                and part["confirmed"] == 9
+                and "pr" not in part
+            )
+            snapshot.transactions[0]["vout"][0]["value"] = 0
+            dropped = await call("GET", path)
+            assert dropped["received"] == 0 and "pr" not in dropped
+            assert "pr" not in await call("POST", donation, checkout)
             assert replies == [200]
             snapshot.transactions[0]["vout"][0]["value"] = 10
             await dispatch_wasm_schedule(jobs.data[0])
@@ -472,18 +485,24 @@ async def run_tests(base):
         assert not replies and len(calls) == 10
         assert (await api.post(url + "/manage", json=retry)).status_code == 400
         print("Verified explicit review after reauthorization", flush=True)
-        mock.stop()
+        replies.extend([200, 200])
         print("Verified owner and public routes", EXT, flush=True)
         browser = await asyncio.create_subprocess_exec(
             "node",
             "dev/browser.mjs",
             cwd=ROOT,
             env=dict(
-                os.environ, BASE_URL=base, ADMIN_TOKEN=token, ENTRY_ID=entry["id"]
+                os.environ,
+                BASE_URL=base,
+                ADMIN_TOKEN=token,
+                ENTRY_ID=entry["id"],
+                FAKE_PAYER_KEY=payer["adminkey"],
             ),
         )
         if await browser.wait():
             raise RuntimeError("Browser verification failed")
+        assert not replies and len(calls) == 12
+        mock.stop()
 
 
 async def test_server(data):

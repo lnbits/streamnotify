@@ -109,6 +109,22 @@ async function customer(frame, width, page) {
   await page.goto(href)
   await frame.getByText('Pay with Lightning').waitFor()
   assert.equal(await frame.locator('code.invoice').textContent(), payment)
+  // The script receives only the temporary FakeWallet payer key. The public
+  // browser page remains unauthenticated and never receives that key.
+  const paid = await fetch(base + '/api/v1/payments', {
+    method: 'POST',
+    headers: {
+      'X-Api-Key': process.env.FAKE_PAYER_KEY,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ out: true, bolt11: payment }),
+  })
+  assert.ok(paid.ok)
+  await frame.getByRole('heading', { name: 'paid', exact: true }).waitFor()
+  assert.equal(await frame.locator('canvas,code.invoice').count(), 0)
+  await page.reload()
+  await frame.getByRole('heading', { name: 'paid', exact: true }).waitFor()
+  assert.equal(await frame.locator('canvas,code.invoice').count(), 0)
 }
 
 try {
